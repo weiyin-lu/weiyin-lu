@@ -14,4 +14,5 @@
 我根据学校新生军训的实际流程做了这个系统。学生可以自己登记服装尺码，教官按连队记录考勤和成绩，老师在后台统一审核和汇总。
 
 <!-- steam:start -->
+<p align="center"><img src="steam.png" width="480" alt="Steam 近两周游玩的游戏与时长"></p>
 <!-- steam:end -->
