@@ -1,0 +1,120 @@
+name: Steam recent games
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '27 2 * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/steam.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: steam-profile
+
+jobs:
+  recent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch only the last two weeks from Steam
+        id: games
+        env:
+          STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
+        shell: python
+        run: |
+          import html, json, os, pathlib, re, urllib.parse, urllib.request
+          key = os.environ["STEAM_API_KEY"].strip()
+          if not key:
+              print("::notice::Set the STEAM_API_KEY repository secret and rerun this workflow.")
+              raise SystemExit(0)
+          query = urllib.parse.urlencode(dict(key=key, steamid="76561199195365031", count=3))
+          url = "https://api.steampowered.com/IPlayerService/GetRecentlyPlayedGames/v1/?" + query
+          try:
+              with urllib.request.urlopen(url, timeout=25) as response:
+                  data = json.load(response)["response"]
+          except Exception:
+              raise SystemExit("Steam request failed. Check API key and service availability.")
+          games = []
+          for item in data.get("games", [])[:3]:
+              icon = item.get("img_icon_url", "")
+              games.append(dict(appid=int(item["appid"]), name=html.escape(item["name"]),
+                                playtime_2weeks=int(item["playtime_2weeks"]),
+                                img_icon_url=icon if re.fullmatch("[0-9a-fA-F]{40}", icon) else ""))
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "recent.json"
+          path.write_text(json.dumps({"response": {"games": games}}))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("count=" + str(len(games)), file=output)
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.games.outputs.count != ''
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Get only the Steam Stats renderer (v1.4.0)
+        if: steps.games.outputs.count > 0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Nicconike/Steam-Stats
+          ref: 7d722979930a8521760e200e353382666d0cb483
+          path: renderer
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /api/
+            /assets/style.css
+
+      - name: Render recent games without passing credentials
+        if: steps.games.outputs.count > 0
+        working-directory: renderer
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install -q playwright==1.55.0 PyGithub==2.8.1
+          python -m playwright install chromium --only-shell
+          python - <<'PY'
+          import json, os, pathlib
+          from api.card import generate_card_for_recent_games
+          data = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "recent.json").read_text())
+          generate_card_for_recent_games(data)
+          PY
+          test -s assets/recently_played_games.png
+          cp assets/recently_played_games.png ../steam.png
+
+      - name: Show the card only when games are available
+        if: steps.games.outputs.count != ''
+        shell: python
+        env:
+          COUNT: ${{ steps.games.outputs.count }}
+        run: |
+          from pathlib import Path
+          import os
+          readme = Path("README.md")
+          before, sep, rest = readme.read_text().partition("<!-- steam:start -->")
+          if not sep or "<!-- steam:end -->" not in rest:
+              raise SystemExit("Missing Steam section")
+          after = rest.split("<!-- steam:end -->", 1)[1]
+          card = ""
+          if int(os.environ["COUNT"]):
+              card = '<p align="center"><img src="steam.png" width="480" alt="Steam 近两周游玩的游戏与时长"></p>\n'
+          else:
+              Path("steam.png").unlink(missing_ok=True)
+          readme.write_text(before + sep + "\n" + card + "<!-- steam:end -->" + after)
+
+      - name: Publish changes
+        if: steps.games.outputs.count != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add README.md
+          if test -e steam.png || git ls-files --error-unmatch steam.png >/dev/null 2>&1; then
+            git add -A -- steam.png
+          fi
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: 更新 Steam 近期游戏'
+          gh auth setup-git
+          git push origin HEAD:main
