@@ -16,6 +16,9 @@ concurrency:
 jobs:
   recent:
     runs-on: ubuntu-24.04
+    env:
+      # Supported card languages: zh-CN or en
+      CARD_LANGUAGE: zh-CN
     timeout-minutes: 10
     steps:
       - name: Fetch only the last two weeks from Steam
@@ -74,11 +77,44 @@ jobs:
           source "$RUNNER_TEMP/venv/bin/activate"
           pip install -q playwright==1.55.0 PyGithub==2.8.1
           python -m playwright install chromium --only-shell
+          if [ "$CARD_LANGUAGE" = "zh-CN" ] && ! fc-list :lang=zh | grep -q .; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq fonts-noto-cjk
+          fi
           python - <<'PY'
-          import json, os, pathlib
-          from api.card import generate_card_for_recent_games
+          import html, json, os, pathlib, urllib.request
+          from api import card
           data = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "recent.json").read_text())
-          generate_card_for_recent_games(data)
+          if os.environ["CARD_LANGUAGE"] == "zh-CN":
+              def duration(minutes):
+                  h, m = divmod(minutes, 60)
+                  return " ".join(filter(None, [f"{h} 小时" if h else "",
+                                                f"{m} 分钟" if m or not h else ""]))
+
+              for game in data["response"]["games"]:
+                  app = str(game["appid"])
+                  url = f"https://store.steampowered.com/api/appdetails?appids={app}&l=schinese"
+                  try:
+                      with urllib.request.urlopen(url, timeout=5) as response:
+                          name = json.load(response)[app]["data"]["name"]
+                      if isinstance(name, str) and name.strip():
+                          game["name"] = html.escape(name.strip())
+                  except (OSError, ValueError, KeyError, TypeError):
+                      print(f"Using the original name for app {app}")
+
+              render = card.convert_html_to_png
+              def render_chinese(page, output, selector):
+                  text = page.read_text(encoding="utf-8")
+                  text = text.replace('lang="en"', 'lang="zh-CN"').replace(
+                      "<h2>Recently Played Games (Last 2 Weeks)</h2>", "<h2>Steam · 近两周游玩记录</h2>")
+                  page.write_text(text, encoding="utf-8")
+                  return render(page, output, selector)
+
+              card.format_playtime = duration
+              card.convert_html_to_png = render_chinese
+              with open("assets/style.css", "a", encoding="utf-8") as css:
+                  css.write('\nbody {font-family: "Noto Sans CJK SC", sans-serif;} .game-info {overflow-wrap: anywhere;}\n')
+          card.generate_card_for_recent_games(data)
           PY
           test -s assets/recently_played_games.png
           cp assets/recently_played_games.png ../steam.png
@@ -98,7 +134,7 @@ jobs:
           after = rest.split("<!-- steam:end -->", 1)[1]
           card = ""
           if int(os.environ["COUNT"]):
-              card = '<p align="center"><img src="steam.png" width="480" alt="Steam 近两周游玩的游戏与时长"></p>\n'
+              card = '<hr>\n\n<p align="center"><img src="steam.png" width="480" alt="Steam 近两周游玩的游戏与时长"></p>\n'
           else:
               Path("steam.png").unlink(missing_ok=True)
           readme.write_text(before + sep + "\n" + card + "<!-- steam:end -->" + after)
